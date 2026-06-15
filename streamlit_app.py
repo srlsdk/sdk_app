@@ -148,8 +148,8 @@ with tab2:
 # TAB 3 : SUIVI MO
 # ─────────────────────────────────────────────────────────────────────────────
 with tab3:
-    st.header("Suivi Main d'Œuvre")
-    st.write("Envoyez le fichier Excel source (onglet 'Suivi heures').")
+    st.header("Suivi MO")
+    st.write("Envoyez le fichier Excel source.")
 
     mo_xlsx = st.file_uploader("Fichier Excel source", type=["xlsx"], key="mo_upload")
     mois_label = st.text_input("Libellé du mois (optionnel)", value="", key="mo_mois")
