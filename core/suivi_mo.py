@@ -252,10 +252,26 @@ def traiter_multi(fichiers, log=print) -> bytes:
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
+    RESERVED_TITLES = {"history"}
+
     def safe_title(name: str) -> str:
         # Excel : 31 caractères max, pas de : \ / ? * [ ]
-        cleaned = re.sub(r'[:\\/?*\[\]]', '-', name)
-        return cleaned[:31] or "Chantier"
+        # et un nom d'onglet ne peut pas commencer/finir par une apostrophe.
+        cleaned = re.sub(r'[:\\/?*\[\]]', '-', str(name))
+        cleaned = cleaned.strip().strip("'").strip()
+        cleaned = cleaned[:31]
+        if not cleaned or cleaned.lower() in RESERVED_TITLES:
+            cleaned = "Chantier"
+        return cleaned
+
+    def clean_text(value):
+        # Retire les caractères de contrôle illégaux en XML (hors \t \n \r)
+        if not isinstance(value, str):
+            return value
+        return "".join(
+            ch for ch in value
+            if ch in ("\t", "\n", "\r") or ord(ch) >= 0x20
+        )
 
     used_titles = set()
 
@@ -276,13 +292,13 @@ def traiter_multi(fichiers, log=print) -> bytes:
         last_col_letter = openpyxl.utils.get_column_letter(total_col)
         ws.merge_cells(f'A1:{last_col_letter}1')
         t = ws['A1']
-        t.value     = f"Récap jours travaillés — Chantier {cha}"
+        t.value     = clean_text(f"Récap jours travaillés — Chantier {cha}")
         t.font      = Font(bold=True, name="Arial", size=13, color="1F4E79")
         t.alignment = CENTER
         ws.row_dimensions[1].height = 28
 
         def header_cell(cell, value):
-            cell.value     = value
+            cell.value     = clean_text(value)
             cell.font      = HDR_FONT
             cell.fill      = HDR_FILL
             cell.alignment = CENTER
@@ -295,7 +311,7 @@ def traiter_multi(fichiers, log=print) -> bytes:
         ws.row_dimensions[2].height = 22
 
         for i, nom in enumerate(employes, 3):
-            nc = ws.cell(i, 1, nom)
+            nc = ws.cell(i, 1, clean_text(nom))
             nc.font      = NORM_FONT
             nc.alignment = LEFT
             nc.border    = BORDER
