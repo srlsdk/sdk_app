@@ -181,7 +181,7 @@ with tab3:
     # ─────────────────────────────────────────────────────────────────────
     st.subheader("Récap par chantier (tous les mois)")
     st.write(
-        "Envoyez plusieurs fichiers *récap mensuel* générés ci-dessus."
+        "Envoyez plusieurs fichiers *récap mensuel* générés ci-dessus. "
         "Le fichier produit contiendra **un onglet par chantier**, "
         "récapitulant les jours travaillés mois par mois."
     )
