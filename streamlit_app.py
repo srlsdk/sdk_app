@@ -4,9 +4,7 @@ Application Streamlit SDK — regroupe 3 outils :
   2. Saisie Situation : extraction des factures de situation clients (PDF)
                         (Génération automatique ou mise à jour gérée en arrière-plan)
   3. Suivi MO         : récap des jours travaillés par chantier (Excel "Suivi heures")
-
-Clé API Anthropic : à renseigner dans .streamlit/secrets.toml
-    ANTHROPIC_API_KEY = "sk-ant-..."
+                        + récap multi-mois par chantier (à partir des récaps mensuels)
 """
 
 import io
@@ -172,6 +170,65 @@ with tab3:
                             data=result_bytes,
                             file_name="recap_chantiers.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        )
+                    except Exception as e:
+                        st.error(f"Erreur : {e}")
+
+    st.divider()
+
+    # ─────────────────────────────────────────────────────────────────────
+    # SOUS-SECTION : RÉCAP PAR CHANTIER (MULTI-MOIS)
+    # ─────────────────────────────────────────────────────────────────────
+    st.subheader("Récap par chantier (tous les mois)")
+    st.write(
+        "Envoyez plusieurs fichiers *récap mensuel* générés ci-dessus "
+        "(ex : recap_chantiers_janv.xlsx, recap_chantiers_fev.xlsx, ...). "
+        "Le fichier produit contiendra **un onglet par chantier**, "
+        "récapitulant les jours travaillés mois par mois."
+    )
+
+    mo_multi_files = st.file_uploader(
+        "Fichiers récap mensuels",
+        type=["xlsx"],
+        accept_multiple_files=True,
+        key="mo_multi_upload",
+    )
+
+    if mo_multi_files:
+        st.write("Vérifiez / ajustez le libellé de chaque mois (utilisé comme nom de colonne) :")
+        mois_labels_input = {}
+        for f in mo_multi_files:
+            try:
+                import openpyxl as _openpyxl
+                _wb = _openpyxl.load_workbook(io.BytesIO(f.getvalue()), read_only=True)
+                sheet_title = _wb.sheetnames[0]
+            except Exception:
+                sheet_title = ""
+            guess = suivi_mo.guess_month_label(f.name, sheet_title)
+            mois_labels_input[f.name] = st.text_input(
+                f"Libellé pour « {f.name} »", value=guess, key=f"mo_multi_label_{f.name}"
+            )
+
+        if st.button("Générer le récap par chantier", key="mo_multi_run"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                fichiers = []
+                for f in mo_multi_files:
+                    target = tmp_path / f.name
+                    with open(target, "wb") as dst:
+                        dst.write(f.getvalue())
+                    fichiers.append((mois_labels_input[f.name], str(target)))
+
+                with st.spinner("Génération en cours..."):
+                    try:
+                        result_bytes = suivi_mo.traiter_multi(fichiers, log=st.write)
+                        st.success("Récap par chantier généré.")
+                        st.download_button(
+                            "Télécharger le récap par chantier",
+                            data=result_bytes,
+                            file_name="recap_par_chantier.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            key="mo_multi_download",
                         )
                     except Exception as e:
                         st.error(f"Erreur : {e}")
