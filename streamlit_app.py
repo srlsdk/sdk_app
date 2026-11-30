@@ -100,15 +100,11 @@ with tab1:
                             st.session_state["facture_xlsx"] = saisie_facture.traiter(
                                 pdf_paths, api_key, log=log
                             )
-                            st.session_state["facture_logs"] = "\n".join(logs[-30:])
                             st.success("Extraction terminée.")
                         except Exception as e:
                             st.error(f"Erreur : {e}")
 
     if "facture_xlsx" in st.session_state:
-        if "facture_logs" in st.session_state and st.session_state["facture_logs"]:
-            with st.expander("Voir les logs de la dernière extraction", expanded=False):
-                st.text(st.session_state["facture_logs"])
         st.download_button(
             "Télécharger le fichier Excel",
             data=st.session_state["facture_xlsx"],
