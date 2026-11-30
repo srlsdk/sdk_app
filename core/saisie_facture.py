@@ -23,6 +23,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from core.config import HAIKU_MODEL
+
 # --- dépendances conversion PDF -> images (optionnelles) -----------------------
 PDF_RENDER_AVAILABLE = False
 try:
@@ -32,7 +34,7 @@ except ImportError:
     pass
 
 # --- constantes ------------------------------------------------------------------
-MODEL      = "claude-haiku-5-5"
+MODEL      = HAIKU_MODEL
 MAX_TOKENS = 8192
 RETRY_WAIT = 5
 
