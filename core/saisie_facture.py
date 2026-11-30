@@ -13,7 +13,7 @@ import json
 import re
 import time
 from pathlib import Path
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pdfplumber
 import anthropic
@@ -163,7 +163,7 @@ def ocr_pdf(pdf_path: Path, log) -> tuple:
     results = [None] * nb_pages
     pages_faibles = []
 
-    with ProcessPoolExecutor(max_workers=OCR_WORKERS) as executor:
+    with ThreadPoolExecutor(max_workers=OCR_WORKERS) as executor:
         futures = {executor.submit(_ocr_one_page, a): a[0] for a in args_list}
         for future in as_completed(futures):
             page_idx, text, chars = future.result()
