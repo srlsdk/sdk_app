@@ -86,7 +86,7 @@ USER_PROMPT = "Extrais toutes les factures présentes dans ce document en JSON."
 
 def extraire_donnees_pdf(pdf_path: str, api_key: str) -> list:
     """Envoie le PDF à Claude et retourne la liste des factures extraites."""
-    client = anthropic.Anthropic(api_key=api_key)
+    client = anthropic.Anthropic(api_key=api_key, timeout=120.0)
 
     with open(pdf_path, "rb") as f:
         pdf_b64 = base64.standard_b64encode(f.read()).decode("utf-8")
