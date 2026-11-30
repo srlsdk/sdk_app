@@ -292,7 +292,7 @@ def process_pdf(pdf_path: Path, api_key: str, log) -> list:
         nb_pages_ocr = text.count("=== PAGE")
         log(f"     OCR terminé : {nb_pages_ocr} pages OK, {len(text)} chars → appel API")
 
-    client = anthropic.Anthropic(api_key=api_key)
+    client = anthropic.Anthropic(api_key=api_key, timeout=120.0)
     rows = call_claude(client, text, pdf_path.name, log)
 
     log(f"     → {len(rows)} ligne(s) extraite(s)")
