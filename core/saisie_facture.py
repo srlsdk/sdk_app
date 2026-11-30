@@ -2,48 +2,44 @@
 core/saisie_facture.py
 ----------------------
 Extraction de factures fournisseurs (BL) depuis un ou plusieurs PDF,
-avec OCR de secours, et génération d'un fichier Excel récapitulatif.
+avec lecture visuelle par Claude en secours pour les PDF scannés,
+et génération d'un fichier Excel récapitulatif.
 
 Logique métier identique au script CLI d'origine (saisie_facture.py v3),
 adaptée pour être appelée depuis Streamlit (entrées/sorties en mémoire).
 """
 
+import base64
 import io
 import json
 import re
 import time
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import pdfplumber
 import anthropic
 import pandas as pd
+import pdfplumber
 from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-# --- dépendances OCR (optionnelles) --------------------------------------------
-OCR_AVAILABLE = False
+# --- dépendances conversion PDF -> images (optionnelles) -----------------------
+PDF_RENDER_AVAILABLE = False
 try:
     from pdf2image import convert_from_path, pdfinfo_from_path
-    import pytesseract
-    from PIL import ImageFilter, ImageOps
-    OCR_AVAILABLE = True
+    PDF_RENDER_AVAILABLE = True
 except ImportError:
     pass
 
 # --- constantes ------------------------------------------------------------------
-MODEL      = "claude-haiku-4-5-20251001"
+MODEL      = "claude-haiku-5-5"
 MAX_TOKENS = 8192
 RETRY_WAIT = 5
 
-OCR_MIN_CHARS_PER_PAGE   = 30
 MIN_CHARS_PER_PAGE_NATIVE = 300
-MAX_TEXT_CHARS           = 400_000
-PAGES_PER_CHUNK          = 15
-
-# nb de pages OCR traitées en parallèle (ajusté selon l'environnement)
-OCR_WORKERS = 4
+MAX_TEXT_CHARS            = 400_000
+PAGES_PER_CHUNK_TEXT      = 15
+PAGES_PER_CHUNK_VISION    = 5
 
 COLUMNS = [
     "Fournisseur",
@@ -59,7 +55,7 @@ COLUMNS = [
 
 SYSTEM_PROMPT = """Tu es un expert en extraction de données de factures françaises (secteur BTP / plomberie / chauffage).
 
-Depuis le texte brut d'un PDF de factures fournisseurs, extrais les informations suivantes.
+Depuis le contenu d'un PDF de factures fournisseurs (texte extrait ou pages scannées en images), extrais les informations suivantes.
 Retourne UNIQUEMENT un tableau JSON valide (sans markdown, sans texte avant ou après).
 
 Chaque élément représente UN bon de livraison (BL).
@@ -127,63 +123,36 @@ def extract_pdf_text_native(pdf_path: Path) -> tuple:
     return full, nb_pages
 
 
-# --- OCR ----------------------------------------------------------------------------
-def _ocr_one_page(args: tuple) -> tuple:
-    """Fonction top-level nécessaire pour ProcessPoolExecutor."""
-    page_idx, img_bytes, tesseract_config = args
-
-    import pytesseract as _pt
-    from PIL import Image, ImageFilter, ImageOps
-    import io as _io
-
-    img = Image.open(_io.BytesIO(img_bytes))
-    img = img.convert("L")
-    img = ImageOps.autocontrast(img, cutoff=2)
-    img = img.filter(ImageFilter.SHARPEN)
-
-    text = _pt.image_to_string(img, lang="fra", config=tesseract_config)
-    return page_idx, text, len(text.strip())
-
-
-def ocr_pdf(pdf_path: Path, log) -> tuple:
-    """Convertit les pages par lots puis OCR en parallèle."""
-    tesseract_config = r"--oem 1 --psm 6"
-    BATCH = 10
-
-    nb_pages = pdfinfo_from_path(str(pdf_path))["Pages"]
-    log(f"     {nb_pages} page(s) — OCR par lots de {BATCH}, {OCR_WORKERS} workers...")
-
-    results = []
-    with ThreadPoolExecutor(max_workers=OCR_WORKERS) as executor:
-        for start in range(1, nb_pages + 1, BATCH):
-            end = min(start + BATCH - 1, nb_pages)
-            images = convert_from_path(
-                str(pdf_path), dpi=200, fmt="png",
-                first_page=start, last_page=end, grayscale=True,
-            )
-            args_list = []
-            for offset, img in enumerate(images):
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                args_list.append((start + offset, buf.getvalue(), tesseract_config))
-            del images
-            results.extend(executor.map(_ocr_one_page, args_list))
-            log(f"     Pages {start}-{end}/{nb_pages} traitées")
-
-    pages_faibles = []
-    pages_text = []
-    for page_idx, text, chars in results:
-        if chars < OCR_MIN_CHARS_PER_PAGE:
-            pages_faibles.append(page_idx)
-            log(f"     [AVERTISSEMENT] Page {page_idx}/{nb_pages} : {chars} chars seulement")
-        else:
-            log(f"     [OK] Page {page_idx}/{nb_pages} : {chars} chars")
-        pages_text.append(f"=== PAGE {page_idx} ===\n{text}")
-
-    return "\n".join(pages_text), pages_faibles
+# --- conversion PDF scanné -> images base64 -------------------------------------
+def _render_pdf_pages_b64(pdf_path: Path, start_page: int, end_page: int) -> list:
+    """Convertit une plage de pages PDF en JPEG base64 pour l'API Claude Vision."""
+    images = convert_from_path(
+        str(pdf_path),
+        dpi=160,
+        fmt="jpeg",
+        first_page=start_page,
+        last_page=end_page,
+        grayscale=True,
+    )
+    encoded_pages = []
+    for offset, img in enumerate(images):
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85, optimize=True)
+        b64 = base64.standard_b64encode(buf.getvalue()).decode("utf-8")
+        encoded_pages.append((start_page + offset, b64))
+    return encoded_pages
 
 
 # --- appel Claude --------------------------------------------------------------------
+def _extract_text_from_response(msg) -> str:
+    """Récupère uniquement le contenu textuel (ignore les blocs thinking éventuels)."""
+    text_parts = []
+    for block in msg.content:
+        if getattr(block, "type", None) == "text":
+            text_parts.append(block.text)
+    return "\n".join(text_parts).strip()
+
+
 def _split_text_by_pages(text: str, pages_per_chunk: int) -> list:
     parts = re.split(r"(=== PAGE \d+ ===)", text)
     pages = []
@@ -198,11 +167,10 @@ def _split_text_by_pages(text: str, pages_per_chunk: int) -> list:
     return chunks if chunks else [text]
 
 
-def _call_claude_once(client, text: str, filename: str, chunk_info: str, log) -> list:
-    tokens_estimes = len(text) // 4
-    if tokens_estimes > 40_000:
-        pause = min((tokens_estimes / 50_000) * 65, 120)
-        log(f"     Chunk volumineux (~{tokens_estimes:,} tokens) — pause {pause:.0f}s...")
+def _call_claude_once(client, user_content, estimated_tokens: int, log) -> list:
+    if estimated_tokens > 40_000:
+        pause = min((estimated_tokens / 50_000) * 65, 120)
+        log(f"     Chunk volumineux (~{estimated_tokens:,} tokens) — pause {pause:.0f}s...")
         time.sleep(pause)
 
     for attempt in range(5):
@@ -213,10 +181,10 @@ def _call_claude_once(client, text: str, filename: str, chunk_info: str, log) ->
                 system=SYSTEM_PROMPT,
                 messages=[{
                     "role": "user",
-                    "content": f"Fichier : {filename}{chunk_info}\n\n{text}"
+                    "content": user_content,
                 }]
             )
-            raw = msg.content[0].text.strip()
+            raw = _extract_text_from_response(msg)
             raw = re.sub(r"^```(?:json)?\s*", "", raw)
             raw = re.sub(r"\s*```$", "", raw).strip()
             data = json.loads(raw)
@@ -245,24 +213,68 @@ def _call_claude_once(client, text: str, filename: str, chunk_info: str, log) ->
     return []
 
 
-def call_claude(client, text: str, filename: str, log) -> list:
+def call_claude_text(client, text: str, filename: str, log) -> list:
     if len(text) > MAX_TEXT_CHARS:
         log(f"     Avertissement : texte très long ({len(text)} chars), tronqué à {MAX_TEXT_CHARS}")
         text = text[:MAX_TEXT_CHARS]
 
-    chunks = _split_text_by_pages(text, PAGES_PER_CHUNK)
+    chunks = _split_text_by_pages(text, PAGES_PER_CHUNK_TEXT)
     nb_chunks = len(chunks)
 
     if nb_chunks == 1:
-        return _call_claude_once(client, chunks[0], filename, "", log)
+        prompt = f"Fichier : {filename}\n\n{chunks[0]}"
+        return _call_claude_once(client, prompt, len(prompt) // 3, log)
 
-    log(f"     {nb_chunks} tranches de ~{PAGES_PER_CHUNK} pages chacune")
+    log(f"     {nb_chunks} tranches de ~{PAGES_PER_CHUNK_TEXT} pages chacune")
     all_rows = []
     for i, chunk in enumerate(chunks, 1):
         log(f"     Tranche {i}/{nb_chunks}...")
-        rows = _call_claude_once(client, chunk, filename, f" (tranche {i}/{nb_chunks})", log)
+        prompt = f"Fichier : {filename} (tranche {i}/{nb_chunks})\n\n{chunk}"
+        rows = _call_claude_once(client, prompt, len(prompt) // 3, log)
         all_rows.extend(rows)
         if i < nb_chunks:
+            time.sleep(2)
+
+    return all_rows
+
+
+def call_claude_vision(client, pdf_path: Path, nb_pages: int, log) -> list:
+    """Envoie les pages scannées en images à Claude par lots de PAGES_PER_CHUNK_VISION."""
+    nb_chunks = (nb_pages + PAGES_PER_CHUNK_VISION - 1) // PAGES_PER_CHUNK_VISION
+    log(f"     PDF scanné ({nb_pages} page(s)) → lecture visuelle par Claude ({nb_chunks} lot(s))")
+
+    all_rows = []
+    for chunk_idx, start_page in enumerate(range(1, nb_pages + 1, PAGES_PER_CHUNK_VISION), 1):
+        end_page = min(start_page + PAGES_PER_CHUNK_VISION - 1, nb_pages)
+        log(f"     Lot {chunk_idx}/{nb_chunks} (pages {start_page}-{end_page}/{nb_pages})...")
+
+        encoded_pages = _render_pdf_pages_b64(pdf_path, start_page, end_page)
+        content_blocks = [
+            {
+                "type": "text",
+                "text": (
+                    f"Fichier : {pdf_path.name} — pages {start_page} à {end_page} sur {nb_pages}. "
+                    "Lis attentivement chaque page scannée et extrais les bons de livraison en JSON."
+                ),
+            }
+        ]
+        for page_num, b64 in encoded_pages:
+            content_blocks.append({"type": "text", "text": f"=== PAGE {page_num} ==="})
+            content_blocks.append({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/jpeg",
+                    "data": b64,
+                },
+            })
+
+        # ~1 600 tokens par image de page + prompt
+        estimated_tokens = len(encoded_pages) * 1600 + 1500
+        rows = _call_claude_once(client, content_blocks, estimated_tokens, log)
+        all_rows.extend(rows)
+
+        if chunk_idx < nb_chunks:
             time.sleep(2)
 
     return all_rows
@@ -274,26 +286,20 @@ def process_pdf(pdf_path: Path, api_key: str, log) -> list:
     log(f"\n  Fichier : {pdf_path.name}")
 
     text, nb_pages = extract_pdf_text_native(pdf_path)
+    client = anthropic.Anthropic(api_key=api_key, timeout=120.0)
 
     if text.strip():
-        log(f"     Texte natif extrait ({nb_pages} pages, {len(text)} chars) → appel API")
+        log(f"     Texte natif extrait ({nb_pages} pages, {len(text)} chars) → appel API ({MODEL})")
+        rows = call_claude_text(client, text, pdf_path.name, log)
     else:
-        if not OCR_AVAILABLE:
-            log("     ERREUR : OCR non disponible pour ce PDF scanné.")
+        if not PDF_RENDER_AVAILABLE:
+            log("     ERREUR : pdf2image / poppler indisponible pour convertir ce PDF scanné.")
             return []
 
-        text, pages_faibles = ocr_pdf(pdf_path, log)
+        if nb_pages == 0:
+            nb_pages = pdfinfo_from_path(str(pdf_path))["Pages"]
 
-        if pages_faibles:
-            log(f"     ERREUR OCR — Pages avec texte insuffisant : {pages_faibles}")
-            log(f"     Le fichier '{pdf_path.name}' n'a pas pu être traité correctement.")
-            return []
-
-        nb_pages_ocr = text.count("=== PAGE")
-        log(f"     OCR terminé : {nb_pages_ocr} pages OK, {len(text)} chars → appel API")
-
-    client = anthropic.Anthropic(api_key=api_key, timeout=120.0)
-    rows = call_claude(client, text, pdf_path.name, log)
+        rows = call_claude_vision(client, pdf_path, nb_pages, log)
 
     log(f"     → {len(rows)} ligne(s) extraite(s)")
     return rows
