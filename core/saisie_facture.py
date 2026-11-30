@@ -14,6 +14,7 @@ import io
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import anthropic
@@ -39,9 +40,15 @@ MAX_TOKENS = 8192
 RETRY_WAIT = 5
 
 MIN_CHARS_PER_PAGE_NATIVE = 300
+SAMPLE_PAGES_NATIVE       = 3
 MAX_TEXT_CHARS            = 400_000
 PAGES_PER_CHUNK_TEXT      = 15
 PAGES_PER_CHUNK_VISION    = 5
+
+PDF_WORKERS    = 4
+CHUNK_WORKERS  = 4
+RENDER_THREADS = 4
+VISION_DPI     = 140
 
 COLUMNS = [
     "Fournisseur",
@@ -57,27 +64,13 @@ COLUMNS = [
 
 SYSTEM_PROMPT = """Tu es un expert en extraction de données de factures françaises (secteur BTP / plomberie / chauffage).
 
-Depuis le contenu d'un PDF de factures fournisseurs (texte extrait ou pages scannées en images), extrais les informations suivantes.
-Retourne UNIQUEMENT un tableau JSON valide (sans markdown, sans texte avant ou après).
+Depuis le contenu d'un PDF de factures fournisseurs (texte extrait ou pages scannées en images), extrais les informations suivantes en appelant l'outil `enregistrer_bons_livraison`.
 
-Chaque élément représente UN bon de livraison (BL).
-Si une facture regroupe plusieurs BLs (lignes "TOTAL H.T" ou "Total du BL" distincts) → UNE ligne par BL.
-Si une facture n'a qu'un seul BL → une seule ligne.
+Chaque élément de `bons_livraison` représente UN bon de livraison (BL).
+Si une facture regroupe plusieurs BLs (lignes "TOTAL H.T" ou "Total du BL" distincts) → UNE entrée par BL.
+Si une facture n'a qu'un seul BL → une seule entrée.
 
-Champs :
-{
-  "fournisseur"  : "Nom commercial du fournisseur",
-  "chantier"     : "Nom officiel complet de la commune en majuscules",
-  "bon_livraison": "Numéro du BL (ou numéro de commande si pas de BL explicite)",
-  "date_bl"      : "Date du BL au format DD/MM/YYYY",
-  "num_facture"  : "Numéro de facture",
-  "date_facture" : "Date de la facture au format DD/MM/YYYY",
-  "echeance"     : "Date d'échéance DD/MM/YYYY — cherche sur TOUTES les pages",
-  "total_ht"     : total HT du BL en nombre décimal (point comme séparateur décimal),
-  "total_ttc"    : total TTC du BL en nombre décimal
-}
-
-RÈGLES CRITIQUES POUR LE CHAMP 'CHANTIER' :
+RÈGLES CRITIQUES POUR LE CHAMP 'chantier' :
 - Déduis le chantier depuis l'adresse de livraison (code postal + ville).
 - Tu dois TOUJOURS retourner le NOM OFFICIEL COMPLET de la commune en MAJUSCULES.
 - Exemples de normalisation obligatoire :
@@ -97,26 +90,108 @@ AUTRES RÈGLES :
 - Pour H-TUBE (factures multi-pages) : chaque BL a sa ligne "TOTAL H.T xxx".
   Le TTC = HT × 1,20. L'échéance en bas de la dernière page s'applique à TOUS les BLs.
   Si un BL s'étale sur 2 pages, attribue le montant à l'adresse de la 1re page.
-- Si le même numéro de BL apparaît plusieurs fois, ne crée qu'UNE seule ligne.
+- Si le même numéro de BL apparaît plusieurs fois, ne crée qu'UNE seule entrée.
 - Si une valeur est introuvable → null.
 - Si le total HT est 0,00 → null.
-- Retourne UNIQUEMENT le tableau JSON, rien d'autre.
 """
 
+EXTRACTION_TOOL = {
+    "name": "enregistrer_bons_livraison",
+    "description": "Enregistre la liste structurée des bons de livraison extraits des factures.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "bons_livraison": {
+                "type": "array",
+                "description": "Liste des bons de livraison extraits (un élément par BL).",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "fournisseur": {
+                            "type": ["string", "null"],
+                            "description": "Nom commercial du fournisseur",
+                        },
+                        "chantier": {
+                            "type": ["string", "null"],
+                            "description": "Nom officiel complet de la commune en MAJUSCULES",
+                        },
+                        "bon_livraison": {
+                            "type": ["string", "null"],
+                            "description": "Numéro du BL (ou numéro de commande si pas de BL explicite)",
+                        },
+                        "date_bl": {
+                            "type": ["string", "null"],
+                            "description": "Date du BL au format DD/MM/YYYY",
+                        },
+                        "num_facture": {
+                            "type": ["string", "null"],
+                            "description": "Numéro de facture",
+                        },
+                        "date_facture": {
+                            "type": ["string", "null"],
+                            "description": "Date de la facture au format DD/MM/YYYY",
+                        },
+                        "echeance": {
+                            "type": ["string", "null"],
+                            "description": "Date d'échéance DD/MM/YYYY — cherche sur TOUTES les pages",
+                        },
+                        "total_ht": {
+                            "type": ["number", "null"],
+                            "description": "Total HT du BL en nombre décimal",
+                        },
+                        "total_ttc": {
+                            "type": ["number", "null"],
+                            "description": "Total TTC du BL en nombre décimal",
+                        },
+                    },
+                    "required": [
+                        "fournisseur",
+                        "chantier",
+                        "bon_livraison",
+                        "date_bl",
+                        "num_facture",
+                        "date_facture",
+                        "echeance",
+                        "total_ht",
+                        "total_ttc",
+                    ],
+                },
+            }
+        },
+        "required": ["bons_livraison"],
+    },
+}
 
-# --- extraction texte native (pdfplumber) -----------------------------------------
+
+# --- extraction texte native (pdfplumber avec détection rapide de scan) -----------
 def extract_pdf_text_native(pdf_path: Path) -> tuple:
     pages_text = []
     chars_par_page = []
     with pdfplumber.open(str(pdf_path)) as pdf:
         nb_pages = len(pdf.pages)
-        for i, page in enumerate(pdf.pages, 1):
-            text = page.extract_text(x_tolerance=2, y_tolerance=2) or ""
-            pages_text.append(f"=== PAGE {i} ===\n{text}")
+        if nb_pages == 0:
+            return "", 0
+
+        # Échantillonnage rapide sur les premières pages pour éviter de parser tout un scan
+        sample_count = min(SAMPLE_PAGES_NATIVE, nb_pages)
+        for i in range(sample_count):
+            text = pdf.pages[i].extract_text(x_tolerance=2, y_tolerance=2) or ""
+            pages_text.append(f"=== PAGE {i + 1} ===\n{text}")
+            chars_par_page.append(len(text.strip()))
+
+        sample_avg = sum(chars_par_page) / sample_count
+        sample_empty = sum(1 for c in chars_par_page if c < 50)
+        if sample_avg < MIN_CHARS_PER_PAGE_NATIVE or sample_empty > sample_count * 0.5:
+            return "", nb_pages
+
+        # Le document est bien natif : on lit le reste des pages
+        for i in range(sample_count, nb_pages):
+            text = pdf.pages[i].extract_text(x_tolerance=2, y_tolerance=2) or ""
+            pages_text.append(f"=== PAGE {i + 1} ===\n{text}")
             chars_par_page.append(len(text.strip()))
 
     full = "\n".join(pages_text)
-    moyenne = sum(chars_par_page) / nb_pages if nb_pages else 0
+    moyenne = sum(chars_par_page) / nb_pages
     pages_vides = sum(1 for c in chars_par_page if c < 50)
 
     if moyenne < MIN_CHARS_PER_PAGE_NATIVE or pages_vides > nb_pages * 0.5:
@@ -130,11 +205,12 @@ def _render_pdf_pages_b64(pdf_path: Path, start_page: int, end_page: int) -> lis
     """Convertit une plage de pages PDF en JPEG base64 pour l'API Claude Vision."""
     images = convert_from_path(
         str(pdf_path),
-        dpi=160,
+        dpi=VISION_DPI,
         fmt="jpeg",
         first_page=start_page,
         last_page=end_page,
         grayscale=True,
+        thread_count=RENDER_THREADS,
     )
     encoded_pages = []
     for offset, img in enumerate(images):
@@ -145,14 +221,47 @@ def _render_pdf_pages_b64(pdf_path: Path, start_page: int, end_page: int) -> lis
     return encoded_pages
 
 
-# --- appel Claude --------------------------------------------------------------------
-def _extract_text_from_response(msg) -> str:
-    """Récupère uniquement le contenu textuel (ignore les blocs thinking éventuels)."""
-    text_parts = []
+# --- appel Claude (avec structured output via tool_choice + gestion troncature) ---
+def _extract_rows_from_tool_response(msg) -> list:
+    """Extrait la liste `bons_livraison` depuis le bloc tool_use renvoyé par Claude."""
     for block in msg.content:
-        if getattr(block, "type", None) == "text":
-            text_parts.append(block.text)
-    return "\n".join(text_parts).strip()
+        if getattr(block, "type", None) == "tool_use" and getattr(block, "name", None) == "enregistrer_bons_livraison":
+            payload = getattr(block, "input", None) or {}
+            rows = payload.get("bons_livraison", [])
+            return rows if isinstance(rows, list) else []
+    return []
+
+
+def _call_claude_once(client, user_content, log) -> tuple:
+    """
+    Appelle l'API Claude avec tool_choice forcé.
+    Retourne (rows, truncated) où truncated=True si stop_reason == 'max_tokens'.
+    """
+    for attempt in range(3):
+        try:
+            msg = client.messages.create(
+                model=MODEL,
+                max_tokens=MAX_TOKENS,
+                system=SYSTEM_PROMPT,
+                tools=[EXTRACTION_TOOL],
+                tool_choice={"type": "tool", "name": "enregistrer_bons_livraison"},
+                messages=[{
+                    "role": "user",
+                    "content": user_content,
+                }],
+            )
+            if getattr(msg, "stop_reason", None) == "max_tokens":
+                return [], True
+
+            rows = _extract_rows_from_tool_response(msg)
+            return rows, False
+
+        except anthropic.APIError as e:
+            log(f"     Erreur API (tentative {attempt + 1}/3) : {e}")
+            if attempt < 2:
+                time.sleep(RETRY_WAIT * (attempt + 1))
+
+    return [], False
 
 
 def _split_text_by_pages(text: str, pages_per_chunk: int) -> list:
@@ -169,50 +278,31 @@ def _split_text_by_pages(text: str, pages_per_chunk: int) -> list:
     return chunks if chunks else [text]
 
 
-def _call_claude_once(client, user_content, estimated_tokens: int, log) -> list:
-    if estimated_tokens > 40_000:
-        pause = min((estimated_tokens / 50_000) * 65, 120)
-        log(f"     Chunk volumineux (~{estimated_tokens:,} tokens) — pause {pause:.0f}s...")
-        time.sleep(pause)
+def _process_text_chunk(client, chunk: str, filename: str, label: str, log) -> list:
+    """Traite une tranche texte ; redécoupe automatiquement en deux si max_tokens est atteint."""
+    prompt = f"Fichier : {filename}{label}\n\n{chunk}"
+    rows, truncated = _call_claude_once(client, prompt, log)
+    if not truncated:
+        return rows
 
-    for attempt in range(5):
-        try:
-            msg = client.messages.create(
-                model=MODEL,
-                max_tokens=MAX_TOKENS,
-                system=SYSTEM_PROMPT,
-                messages=[{
-                    "role": "user",
-                    "content": user_content,
-                }]
-            )
-            raw = _extract_text_from_response(msg)
-            raw = re.sub(r"^```(?:json)?\s*", "", raw)
-            raw = re.sub(r"\s*```$", "", raw).strip()
-            data = json.loads(raw)
-            return data if isinstance(data, list) else []
+    log(f"     Tranche{label} tronquée (max_tokens) → redécoupage automatique en 2 sous-tranches...")
+    parts = re.split(r"(=== PAGE \d+ ===)", chunk)
+    pages = [parts[i] + (parts[i + 1] if i + 1 < len(parts) else "") for i in range(1, len(parts), 2)]
 
-        except json.JSONDecodeError as e:
-            log(f"     JSON invalide (tentative {attempt+1}/5) : {e}")
-            if attempt < 4:
-                time.sleep(RETRY_WAIT)
+    if len(pages) > 1:
+        mid = len(pages) // 2
+        sub_chunks = ["".join(pages[:mid]), "".join(pages[mid:])]
+    elif len(chunk) > 2000:
+        mid = len(chunk) // 2
+        sub_chunks = [chunk[:mid], chunk[mid:]]
+    else:
+        log(f"     Impossible de redécouper davantage la tranche{label}.")
+        return []
 
-        except anthropic.RateLimitError as e:
-            wait = 60 * (attempt + 1)
-            try:
-                retry_after = int(e.response.headers.get("retry-after", wait))
-                wait = max(wait, retry_after)
-            except Exception:
-                pass
-            log(f"     Rate limit (tentative {attempt+1}/5) — attente {wait}s...")
-            time.sleep(wait)
-
-        except anthropic.APIError as e:
-            log(f"     Erreur API (tentative {attempt+1}/5) : {e}")
-            if attempt < 4:
-                time.sleep(RETRY_WAIT * 2)
-
-    return []
+    combined = []
+    for idx, sub in enumerate(sub_chunks, 1):
+        combined.extend(_process_text_chunk(client, sub, filename, f"{label}.{idx}", log))
+    return combined
 
 
 def call_claude_text(client, text: str, filename: str, log) -> list:
@@ -224,71 +314,100 @@ def call_claude_text(client, text: str, filename: str, log) -> list:
     nb_chunks = len(chunks)
 
     if nb_chunks == 1:
-        prompt = f"Fichier : {filename}\n\n{chunks[0]}"
-        return _call_claude_once(client, prompt, len(prompt) // 3, log)
+        return _process_text_chunk(client, chunks[0], filename, "", log)
 
-    log(f"     {nb_chunks} tranches de ~{PAGES_PER_CHUNK_TEXT} pages chacune")
-    all_rows = []
-    for i, chunk in enumerate(chunks, 1):
-        log(f"     Tranche {i}/{nb_chunks}...")
-        prompt = f"Fichier : {filename} (tranche {i}/{nb_chunks})\n\n{chunk}"
-        rows = _call_claude_once(client, prompt, len(prompt) // 3, log)
-        all_rows.extend(rows)
-        if i < nb_chunks:
-            time.sleep(2)
+    log(f"     {nb_chunks} tranches de ~{PAGES_PER_CHUNK_TEXT} pages (traitement parallèle)")
+    results = [None] * nb_chunks
 
-    return all_rows
+    def work(idx, chunk):
+        buf = []
+        label = f" (tranche {idx + 1}/{nb_chunks})"
+        buf.append(f"     Tranche {idx + 1}/{nb_chunks}...")
+        rows = _process_text_chunk(client, chunk, filename, label, buf.append)
+        return idx, rows, buf
+
+    with ThreadPoolExecutor(max_workers=min(CHUNK_WORKERS, nb_chunks)) as ex:
+        futures = [ex.submit(work, i, c) for i, c in enumerate(chunks)]
+        for fut in as_completed(futures):
+            idx, rows, buf = fut.result()
+            results[idx] = rows
+            for line in buf:
+                log(line)
+
+    return [r for rows in results if rows for r in rows]
+
+
+def _process_vision_range(client, pdf_path: Path, start_page: int, end_page: int, nb_pages: int, log) -> list:
+    """Traite une plage de pages scannées ; réduit la plage de moitié si max_tokens est atteint."""
+    encoded_pages = _render_pdf_pages_b64(pdf_path, start_page, end_page)
+    content_blocks = [
+        {
+            "type": "text",
+            "text": (
+                f"Fichier : {pdf_path.name} — pages {start_page} à {end_page} sur {nb_pages}. "
+                "Lis attentivement chaque page scannée et extrais les bons de livraison."
+            ),
+        }
+    ]
+    for page_num, b64 in encoded_pages:
+        content_blocks.append({"type": "text", "text": f"=== PAGE {page_num} ==="})
+        content_blocks.append({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/jpeg",
+                "data": b64,
+            },
+        })
+
+    rows, truncated = _call_claude_once(client, content_blocks, log)
+    if not truncated:
+        return rows
+
+    if start_page < end_page:
+        mid = (start_page + end_page) // 2
+        log(f"     Lot pages {start_page}-{end_page} tronqué (max_tokens) → redécoupage en {start_page}-{mid} et {mid + 1}-{end_page}...")
+        left = _process_vision_range(client, pdf_path, start_page, mid, nb_pages, log)
+        right = _process_vision_range(client, pdf_path, mid + 1, end_page, nb_pages, log)
+        return left + right
+
+    log(f"     Page {start_page} tronquée malgré le découpage unitaire.")
+    return []
 
 
 def call_claude_vision(client, pdf_path: Path, nb_pages: int, log) -> list:
-    """Envoie les pages scannées en images à Claude par lots de PAGES_PER_CHUNK_VISION."""
-    nb_chunks = (nb_pages + PAGES_PER_CHUNK_VISION - 1) // PAGES_PER_CHUNK_VISION
-    log(f"     PDF scanné ({nb_pages} page(s)) → lecture visuelle par Claude ({nb_chunks} lot(s))")
+    """Envoie les pages scannées en images à Claude en parallèle par lots."""
+    ranges = [
+        (start_page, min(start_page + PAGES_PER_CHUNK_VISION - 1, nb_pages))
+        for start_page in range(1, nb_pages + 1, PAGES_PER_CHUNK_VISION)
+    ]
+    nb_chunks = len(ranges)
+    log(f"     PDF scanné ({nb_pages} page(s)) → lecture visuelle par Claude ({nb_chunks} lot(s) en parallèle)")
 
-    all_rows = []
-    for chunk_idx, start_page in enumerate(range(1, nb_pages + 1, PAGES_PER_CHUNK_VISION), 1):
-        end_page = min(start_page + PAGES_PER_CHUNK_VISION - 1, nb_pages)
-        log(f"     Lot {chunk_idx}/{nb_chunks} (pages {start_page}-{end_page}/{nb_pages})...")
+    results = [None] * nb_chunks
 
-        encoded_pages = _render_pdf_pages_b64(pdf_path, start_page, end_page)
-        content_blocks = [
-            {
-                "type": "text",
-                "text": (
-                    f"Fichier : {pdf_path.name} — pages {start_page} à {end_page} sur {nb_pages}. "
-                    "Lis attentivement chaque page scannée et extrais les bons de livraison en JSON."
-                ),
-            }
-        ]
-        for page_num, b64 in encoded_pages:
-            content_blocks.append({"type": "text", "text": f"=== PAGE {page_num} ==="})
-            content_blocks.append({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": "image/jpeg",
-                    "data": b64,
-                },
-            })
+    def work(idx, start_p, end_p):
+        buf = [f"     Lot {idx + 1}/{nb_chunks} (pages {start_p}-{end_p}/{nb_pages})..."]
+        rows = _process_vision_range(client, pdf_path, start_p, end_p, nb_pages, buf.append)
+        return idx, rows, buf
 
-        # ~1 600 tokens par image de page + prompt
-        estimated_tokens = len(encoded_pages) * 1600 + 1500
-        rows = _call_claude_once(client, content_blocks, estimated_tokens, log)
-        all_rows.extend(rows)
+    with ThreadPoolExecutor(max_workers=min(CHUNK_WORKERS, nb_chunks)) as ex:
+        futures = [ex.submit(work, i, s, e) for i, (s, e) in enumerate(ranges)]
+        for fut in as_completed(futures):
+            idx, rows, buf = fut.result()
+            results[idx] = rows
+            for line in buf:
+                log(line)
 
-        if chunk_idx < nb_chunks:
-            time.sleep(2)
-
-    return all_rows
+    return [r for rows in results if rows for r in rows]
 
 
 # --- traitement d'un PDF ---------------------------------------------------------------
-def process_pdf(pdf_path: Path, api_key: str, log) -> list:
+def process_pdf(pdf_path: Path, client: anthropic.Anthropic, log) -> list:
     """Retourne la liste des lignes (dict) extraites pour ce PDF."""
     log(f"\n  Fichier : {pdf_path.name}")
 
     text, nb_pages = extract_pdf_text_native(pdf_path)
-    client = anthropic.Anthropic(api_key=api_key, timeout=120.0)
 
     if text.strip():
         log(f"     Texte natif extrait ({nb_pages} pages, {len(text)} chars) → appel API ({MODEL})")
@@ -385,9 +504,24 @@ def traiter(pdf_paths: list, api_key: str, log=print) -> bytes:
     pdf_paths : liste de chemins (Path) vers des PDF sur disque (temp dir).
     Retourne le contenu xlsx en bytes.
     """
-    all_rows = []
-    for pdf_path in pdf_paths:
-        rows = process_pdf(Path(pdf_path), api_key, log)
-        all_rows.extend(rows)
+    if not pdf_paths:
+        return build_excel([])
 
+    client = anthropic.Anthropic(api_key=api_key, timeout=120.0, max_retries=5)
+    results = [None] * len(pdf_paths)
+
+    def work(idx, path):
+        buf = []
+        rows = process_pdf(Path(path), client, buf.append)
+        return idx, rows, buf
+
+    with ThreadPoolExecutor(max_workers=min(PDF_WORKERS, len(pdf_paths))) as ex:
+        futures = [ex.submit(work, i, p) for i, p in enumerate(pdf_paths)]
+        for fut in as_completed(futures):
+            idx, rows, buf = fut.result()
+            results[idx] = rows
+            for line in buf:
+                log(line)
+
+    all_rows = [r for rows in results if rows for r in rows]
     return build_excel(all_rows)
