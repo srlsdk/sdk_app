@@ -16,6 +16,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
+from core.config import HAIKU_MODEL
+
 # ─────────────────────────────────────────────────────────────────────────────
 # CONFIGURATION
 # ─────────────────────────────────────────────────────────────────────────────
@@ -92,7 +94,7 @@ def extraire_donnees_pdf(pdf_path: str, api_key: str) -> list:
         pdf_b64 = base64.standard_b64encode(f.read()).decode("utf-8")
 
     message = client.messages.create(
-        model="claude-haiku-4-5-20251001",
+        model=HAIKU_MODEL,
         max_tokens=4096,
         system=SYSTEM_PROMPT,
         messages=[
@@ -113,7 +115,11 @@ def extraire_donnees_pdf(pdf_path: str, api_key: str) -> list:
         ],
     )
 
-    contenu = message.content[0].text.strip()
+    text_parts = [
+        block.text for block in message.content
+        if getattr(block, "type", None) == "text"
+    ]
+    contenu = "\n".join(text_parts).strip()
     match = re.search(r"\[.*\]", contenu, re.DOTALL)
     json_clean = match.group(0) if match else contenu
 
