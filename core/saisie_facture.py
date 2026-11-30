@@ -25,7 +25,7 @@ from openpyxl.utils import get_column_letter
 # --- dépendances OCR (optionnelles) --------------------------------------------
 OCR_AVAILABLE = False
 try:
-    from pdf2image import convert_from_path
+    from pdf2image import convert_from_path, pdfinfo_from_path
     import pytesseract
     from PIL import ImageFilter, ImageOps
     OCR_AVAILABLE = True
@@ -146,29 +146,31 @@ def _ocr_one_page(args: tuple) -> tuple:
 
 
 def ocr_pdf(pdf_path: Path, log) -> tuple:
-    """Convertit toutes les pages en images puis OCR en parallèle."""
+    """Convertit les pages par lots puis OCR en parallèle."""
     tesseract_config = r"--oem 1 --psm 6"
+    BATCH = 10
 
-    log(f"     Conversion PDF → images (DPI 300)...")
-    images = convert_from_path(str(pdf_path), dpi=200, fmt="png")
-    nb_pages = len(images)
-    log(f"     {nb_pages} page(s) — OCR sur {OCR_WORKERS} workers en parallèle...")
+    nb_pages = pdfinfo_from_path(str(pdf_path))["Pages"]
+    log(f"     {nb_pages} page(s) — OCR par lots de {BATCH}, {OCR_WORKERS} workers...")
 
-    args_list = []
-    for i, img in enumerate(images, 1):
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        args_list.append((i, buf.getvalue(), tesseract_config))
-
-    results = [None] * nb_pages
-    pages_faibles = []
-
+    results = []
     with ThreadPoolExecutor(max_workers=OCR_WORKERS) as executor:
-        futures = {executor.submit(_ocr_one_page, a): a[0] for a in args_list}
-        for future in as_completed(futures):
-            page_idx, text, chars = future.result()
-            results[page_idx - 1] = (page_idx, text, chars)
+        for start in range(1, nb_pages + 1, BATCH):
+            end = min(start + BATCH - 1, nb_pages)
+            images = convert_from_path(
+                str(pdf_path), dpi=200, fmt="png",
+                first_page=start, last_page=end, grayscale=True,
+            )
+            args_list = []
+            for offset, img in enumerate(images):
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                args_list.append((start + offset, buf.getvalue(), tesseract_config))
+            del images
+            results.extend(executor.map(_ocr_one_page, args_list))
+            log(f"     Pages {start}-{end}/{nb_pages} traitées")
 
+    pages_faibles = []
     pages_text = []
     for page_idx, text, chars in results:
         if chars < OCR_MIN_CHARS_PER_PAGE:
