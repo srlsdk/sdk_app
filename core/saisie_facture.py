@@ -5,13 +5,15 @@ Extraction de factures fournisseurs (BL) depuis un ou plusieurs PDF,
 avec lecture visuelle par Claude en secours pour les PDF scannés,
 et génération d'un fichier Excel récapitulatif.
 
-Logique métier identique au script CLI d'origine (saisie_facture.py v3),
-adaptée pour être appelée depuis Streamlit (entrées/sorties en mémoire).
+Adapté pour Streamlit (entrées/sorties en mémoire) avec :
+- 1 traitement principal par PDF (pas de découpage arbitraire tous les 15 pages)
+- parallélisation sur les fichiers PDF (1 PDF = 1 fournisseur dans la grande majorité des cas)
+- redécoupage automatique uniquement si `stop_reason == "max_tokens"`
+- post-traitement léger : propagation de l'échéance par facture et normalisation des communes
 """
 
 import base64
 import io
-import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -42,13 +44,29 @@ RETRY_WAIT = 5
 MIN_CHARS_PER_PAGE_NATIVE = 300
 SAMPLE_PAGES_NATIVE       = 3
 MAX_TEXT_CHARS            = 400_000
-PAGES_PER_CHUNK_TEXT      = 15
-PAGES_PER_CHUNK_VISION    = 5
+MAX_VISION_PAGES_DIRECT   = 25
+VISION_SUBCHUNK_PAGES     = 8
 
 PDF_WORKERS    = 4
-CHUNK_WORKERS  = 4
 RENDER_THREADS = 4
-VISION_DPI     = 140
+VISION_DPI     = 160
+
+COMMUNE_ALIASES = {
+    "CLICHY": "CLICHY-SOUS-BOIS",
+    "93390 CLICHY": "CLICHY-SOUS-BOIS",
+    "PAVILLONS": "LES PAVILLONS-SOUS-BOIS",
+    "PAVILLONS-SOUS-BOIS": "LES PAVILLONS-SOUS-BOIS",
+    "93320 PAVILLONS": "LES PAVILLONS-SOUS-BOIS",
+    "BOIS COLOMBES": "BOIS-COLOMBES",
+    "ST-CYR": "SAINT-CYR-L'ÉCOLE",
+    "SAINT-CYR-L'ECOLE": "SAINT-CYR-L'ÉCOLE",
+    "SAINT-CYR-L'ÉCOLE": "SAINT-CYR-L'ÉCOLE",
+    "KREMLIN-BICETRE": "LE KREMLIN-BICÊTRE",
+    "LE KREMLIN-BICETRE": "LE KREMLIN-BICÊTRE",
+    "LE KREMLIN-BICÊTRE": "LE KREMLIN-BICÊTRE",
+    "BRUYERES": "BRUYÈRES-SUR-OISE",
+    "BRUYERES-SUR-OISE": "BRUYÈRES-SUR-OISE",
+}
 
 COLUMNS = [
     "Fournisseur",
@@ -64,7 +82,7 @@ COLUMNS = [
 
 SYSTEM_PROMPT = """Tu es un expert en extraction de données de factures françaises (secteur BTP / plomberie / chauffage).
 
-Depuis le contenu d'un PDF de factures fournisseurs (texte extrait ou pages scannées en images), extrais les informations suivantes en appelant l'outil `enregistrer_bons_livraison`.
+Le document fourni correspond en général à un fournisseur unique. Extrais les bons de livraison (BL) en appelant l'outil `enregistrer_bons_livraison`.
 
 Chaque élément de `bons_livraison` représente UN bon de livraison (BL).
 Si une facture regroupe plusieurs BLs (lignes "TOTAL H.T" ou "Total du BL" distincts) → UNE entrée par BL.
@@ -172,7 +190,6 @@ def extract_pdf_text_native(pdf_path: Path) -> tuple:
         if nb_pages == 0:
             return "", 0
 
-        # Échantillonnage rapide sur les premières pages pour éviter de parser tout un scan
         sample_count = min(SAMPLE_PAGES_NATIVE, nb_pages)
         for i in range(sample_count):
             text = pdf.pages[i].extract_text(x_tolerance=2, y_tolerance=2) or ""
@@ -184,7 +201,6 @@ def extract_pdf_text_native(pdf_path: Path) -> tuple:
         if sample_avg < MIN_CHARS_PER_PAGE_NATIVE or sample_empty > sample_count * 0.5:
             return "", nb_pages
 
-        # Le document est bien natif : on lit le reste des pages
         for i in range(sample_count, nb_pages):
             text = pdf.pages[i].extract_text(x_tolerance=2, y_tolerance=2) or ""
             pages_text.append(f"=== PAGE {i + 1} ===\n{text}")
@@ -221,7 +237,7 @@ def _render_pdf_pages_b64(pdf_path: Path, start_page: int, end_page: int) -> lis
     return encoded_pages
 
 
-# --- appel Claude (avec structured output via tool_choice + gestion troncature) ---
+# --- appel Claude (1 appel global par PDF, redécoupage uniquement si max_tokens) -
 def _extract_rows_from_tool_response(msg) -> list:
     """Extrait la liste `bons_livraison` depuis le bloc tool_use renvoyé par Claude."""
     for block in msg.content:
@@ -264,88 +280,58 @@ def _call_claude_once(client, user_content, log) -> tuple:
     return [], False
 
 
-def _split_text_by_pages(text: str, pages_per_chunk: int) -> list:
+def _split_text_by_pages(text: str) -> list:
     parts = re.split(r"(=== PAGE \d+ ===)", text)
-    pages = []
-    for i in range(1, len(parts), 2):
-        header = parts[i]
-        content = parts[i + 1] if i + 1 < len(parts) else ""
-        pages.append(header + content)
-
-    chunks = []
-    for i in range(0, max(len(pages), 1), pages_per_chunk):
-        chunks.append("".join(pages[i:i + pages_per_chunk]))
-    return chunks if chunks else [text]
+    pages = [parts[i] + (parts[i + 1] if i + 1 < len(parts) else "") for i in range(1, len(parts), 2)]
+    return pages if pages else [text]
 
 
-def _process_text_chunk(client, chunk: str, filename: str, label: str, log) -> list:
-    """Traite une tranche texte ; redécoupe automatiquement en deux si max_tokens est atteint."""
-    prompt = f"Fichier : {filename}{label}\n\n{chunk}"
+def _extract_from_text_document(client, text: str, filename: str, log, depth: int = 0) -> list:
+    """Envoie le document texte complet en un seul appel ; redécoupe uniquement si max_tokens."""
+    if depth == 0 and len(text) > MAX_TEXT_CHARS:
+        log(f"     Avertissement : texte très long ({len(text)} chars), tronqué à {MAX_TEXT_CHARS}")
+        text = text[:MAX_TEXT_CHARS]
+
+    prompt = f"Fichier : {filename}\n\n{text}"
     rows, truncated = _call_claude_once(client, prompt, log)
     if not truncated:
         return rows
 
-    log(f"     Tranche{label} tronquée (max_tokens) → redécoupage automatique en 2 sous-tranches...")
-    parts = re.split(r"(=== PAGE \d+ ===)", chunk)
-    pages = [parts[i] + (parts[i + 1] if i + 1 < len(parts) else "") for i in range(1, len(parts), 2)]
-
+    log("     Réponse tronquée (max_tokens) → redécoupage du document en 2 parties...")
+    pages = _split_text_by_pages(text)
     if len(pages) > 1:
         mid = len(pages) // 2
-        sub_chunks = ["".join(pages[:mid]), "".join(pages[mid:])]
-    elif len(chunk) > 2000:
-        mid = len(chunk) // 2
-        sub_chunks = [chunk[:mid], chunk[mid:]]
+        parts = ["".join(pages[:mid]), "".join(pages[mid:])]
+    elif len(text) > 2000:
+        mid = len(text) // 2
+        parts = [text[:mid], text[mid:]]
     else:
-        log(f"     Impossible de redécouper davantage la tranche{label}.")
+        log("     Impossible de redécouper davantage le document.")
         return []
 
     combined = []
-    for idx, sub in enumerate(sub_chunks, 1):
-        combined.extend(_process_text_chunk(client, sub, filename, f"{label}.{idx}", log))
+    for part in parts:
+        combined.extend(_extract_from_text_document(client, part, filename, log, depth=depth + 1))
     return combined
 
 
-def call_claude_text(client, text: str, filename: str, log) -> list:
-    if len(text) > MAX_TEXT_CHARS:
-        log(f"     Avertissement : texte très long ({len(text)} chars), tronqué à {MAX_TEXT_CHARS}")
-        text = text[:MAX_TEXT_CHARS]
+def _extract_from_vision_pages(client, pdf_path: Path, start_page: int, end_page: int, nb_pages: int, log) -> list:
+    """Envoie les pages scannées en un seul appel ; scinde si dépassement ou max_tokens."""
+    page_count = end_page - start_page + 1
+    if page_count > MAX_VISION_PAGES_DIRECT:
+        combined = []
+        for s in range(start_page, end_page + 1, VISION_SUBCHUNK_PAGES):
+            e = min(s + VISION_SUBCHUNK_PAGES - 1, end_page)
+            combined.extend(_extract_from_vision_pages(client, pdf_path, s, e, nb_pages, log))
+        return combined
 
-    chunks = _split_text_by_pages(text, PAGES_PER_CHUNK_TEXT)
-    nb_chunks = len(chunks)
-
-    if nb_chunks == 1:
-        return _process_text_chunk(client, chunks[0], filename, "", log)
-
-    log(f"     {nb_chunks} tranches de ~{PAGES_PER_CHUNK_TEXT} pages (traitement parallèle)")
-    results = [None] * nb_chunks
-
-    def work(idx, chunk):
-        buf = []
-        label = f" (tranche {idx + 1}/{nb_chunks})"
-        buf.append(f"     Tranche {idx + 1}/{nb_chunks}...")
-        rows = _process_text_chunk(client, chunk, filename, label, buf.append)
-        return idx, rows, buf
-
-    with ThreadPoolExecutor(max_workers=min(CHUNK_WORKERS, nb_chunks)) as ex:
-        futures = [ex.submit(work, i, c) for i, c in enumerate(chunks)]
-        for fut in as_completed(futures):
-            idx, rows, buf = fut.result()
-            results[idx] = rows
-            for line in buf:
-                log(line)
-
-    return [r for rows in results if rows for r in rows]
-
-
-def _process_vision_range(client, pdf_path: Path, start_page: int, end_page: int, nb_pages: int, log) -> list:
-    """Traite une plage de pages scannées ; réduit la plage de moitié si max_tokens est atteint."""
     encoded_pages = _render_pdf_pages_b64(pdf_path, start_page, end_page)
     content_blocks = [
         {
             "type": "text",
             "text": (
                 f"Fichier : {pdf_path.name} — pages {start_page} à {end_page} sur {nb_pages}. "
-                "Lis attentivement chaque page scannée et extrais les bons de livraison."
+                "Document complet d'un fournisseur : extrais tous les bons de livraison."
             ),
         }
     ]
@@ -367,39 +353,44 @@ def _process_vision_range(client, pdf_path: Path, start_page: int, end_page: int
     if start_page < end_page:
         mid = (start_page + end_page) // 2
         log(f"     Lot pages {start_page}-{end_page} tronqué (max_tokens) → redécoupage en {start_page}-{mid} et {mid + 1}-{end_page}...")
-        left = _process_vision_range(client, pdf_path, start_page, mid, nb_pages, log)
-        right = _process_vision_range(client, pdf_path, mid + 1, end_page, nb_pages, log)
+        left = _extract_from_vision_pages(client, pdf_path, start_page, mid, nb_pages, log)
+        right = _extract_from_vision_pages(client, pdf_path, mid + 1, end_page, nb_pages, log)
         return left + right
 
     log(f"     Page {start_page} tronquée malgré le découpage unitaire.")
     return []
 
 
-def call_claude_vision(client, pdf_path: Path, nb_pages: int, log) -> list:
-    """Envoie les pages scannées en images à Claude en parallèle par lots."""
-    ranges = [
-        (start_page, min(start_page + PAGES_PER_CHUNK_VISION - 1, nb_pages))
-        for start_page in range(1, nb_pages + 1, PAGES_PER_CHUNK_VISION)
-    ]
-    nb_chunks = len(ranges)
-    log(f"     PDF scanné ({nb_pages} page(s)) → lecture visuelle par Claude ({nb_chunks} lot(s) en parallèle)")
+# --- post-traitement léger (échéance par facture + normalisation commune) -------
+def _postprocess_rows(rows: list) -> list:
+    if not rows:
+        return []
 
-    results = [None] * nb_chunks
+    echeance_par_facture = {}
+    for r in rows:
+        fact = str(r.get("num_facture") or "").strip()
+        ech = str(r.get("echeance") or "").strip()
+        if fact and ech and fact not in echeance_par_facture:
+            echeance_par_facture[fact] = ech
 
-    def work(idx, start_p, end_p):
-        buf = [f"     Lot {idx + 1}/{nb_chunks} (pages {start_p}-{end_p}/{nb_pages})..."]
-        rows = _process_vision_range(client, pdf_path, start_p, end_p, nb_pages, buf.append)
-        return idx, rows, buf
+    cleaned = []
+    for r in rows:
+        item = dict(r)
+        fact = str(item.get("num_facture") or "").strip()
+        if fact and not item.get("echeance") and fact in echeance_par_facture:
+            item["echeance"] = echeance_par_facture[fact]
 
-    with ThreadPoolExecutor(max_workers=min(CHUNK_WORKERS, nb_chunks)) as ex:
-        futures = [ex.submit(work, i, s, e) for i, (s, e) in enumerate(ranges)]
-        for fut in as_completed(futures):
-            idx, rows, buf = fut.result()
-            results[idx] = rows
-            for line in buf:
-                log(line)
+        chantier = item.get("chantier")
+        if isinstance(chantier, str) and chantier.strip():
+            norm_key = chantier.strip().upper()
+            if norm_key in COMMUNE_ALIASES:
+                item["chantier"] = COMMUNE_ALIASES[norm_key]
+            else:
+                item["chantier"] = norm_key
 
-    return [r for rows in results if rows for r in rows]
+        cleaned.append(item)
+
+    return cleaned
 
 
 # --- traitement d'un PDF ---------------------------------------------------------------
@@ -411,7 +402,7 @@ def process_pdf(pdf_path: Path, client: anthropic.Anthropic, log) -> list:
 
     if text.strip():
         log(f"     Texte natif extrait ({nb_pages} pages, {len(text)} chars) → appel API ({MODEL})")
-        rows = call_claude_text(client, text, pdf_path.name, log)
+        rows = _extract_from_text_document(client, text, pdf_path.name, log)
     else:
         if not PDF_RENDER_AVAILABLE:
             log("     ERREUR : pdf2image / poppler indisponible pour convertir ce PDF scanné.")
@@ -420,8 +411,10 @@ def process_pdf(pdf_path: Path, client: anthropic.Anthropic, log) -> list:
         if nb_pages == 0:
             nb_pages = pdfinfo_from_path(str(pdf_path))["Pages"]
 
-        rows = call_claude_vision(client, pdf_path, nb_pages, log)
+        log(f"     PDF scanné ({nb_pages} page(s)) → lecture visuelle par Claude ({MODEL}, {VISION_DPI} DPI)")
+        rows = _extract_from_vision_pages(client, pdf_path, 1, nb_pages, nb_pages, log)
 
+    rows = _postprocess_rows(rows)
     log(f"     → {len(rows)} ligne(s) extraite(s)")
     return rows
 
