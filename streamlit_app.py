@@ -12,6 +12,7 @@ import zipfile
 import tempfile
 from pathlib import Path
 
+import openpyxl
 import streamlit as st
 
 from core import saisie_facture, saisie_situation, suivi_mo
@@ -28,6 +29,17 @@ def get_api_key() -> str:
     if not key:
         st.error("Clé API Anthropic manquante. Configurez ANTHROPIC_API_KEY dans les secrets.")
     return key
+
+
+@st.cache_data(show_spinner=False)
+def _read_first_sheet_title(file_bytes: bytes) -> str:
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True)
+        title = wb.sheetnames[0] if wb.sheetnames else ""
+        wb.close()
+        return title
+    except Exception:
+        return ""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -85,16 +97,26 @@ with tab1:
 
                     with st.spinner("Extraction en cours..."):
                         try:
-                            result_bytes = saisie_facture.traiter(pdf_paths, api_key, log=log)
-                            st.success("Extraction terminée.")
-                            st.download_button(
-                                "Télécharger le fichier Excel",
-                                data=result_bytes,
-                                file_name="saisie_facture.xlsx",
-                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            st.session_state["facture_xlsx"] = saisie_facture.traiter(
+                                pdf_paths, api_key, log=log
                             )
+                            st.session_state["facture_logs"] = "\n".join(logs[-30:])
+                            st.success("Extraction terminée.")
                         except Exception as e:
                             st.error(f"Erreur : {e}")
+
+    if "facture_xlsx" in st.session_state:
+        if "facture_logs" in st.session_state and st.session_state["facture_logs"]:
+            with st.expander("Voir les logs de la dernière extraction", expanded=False):
+                st.text(st.session_state["facture_logs"])
+        st.download_button(
+            "Télécharger le fichier Excel",
+            data=st.session_state["facture_xlsx"],
+            file_name="saisie_facture.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="facture_download",
+            on_click="ignore",
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -128,18 +150,22 @@ with tab2:
 
                 with st.spinner("Extraction en cours..."):
                     try:
-                        result_bytes = saisie_situation.traiter(
+                        st.session_state["situation_xlsx"] = saisie_situation.traiter(
                             str(pdf_path), api_key, log=log
                         )
                         st.success("Extraction terminée.")
-                        st.download_button(
-                            "Télécharger le fichier Excel mis à jour",
-                            data=result_bytes,
-                            file_name="suivi_facturation.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        )
                     except Exception as e:
                         st.error(f"Erreur : {e}")
+
+    if "situation_xlsx" in st.session_state:
+        st.download_button(
+            "Télécharger le fichier Excel mis à jour",
+            data=st.session_state["situation_xlsx"],
+            file_name="suivi_facturation.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="situation_download",
+            on_click="ignore",
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -163,16 +189,22 @@ with tab3:
 
                 with st.spinner("Génération en cours..."):
                     try:
-                        result_bytes = suivi_mo.traiter(str(tmp_path), mois_label=mois_label, log=st.write)
-                        st.success("Récap généré.")
-                        st.download_button(
-                            "Télécharger le récap",
-                            data=result_bytes,
-                            file_name="recap_chantiers.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        st.session_state["mo_recap_xlsx"] = suivi_mo.traiter(
+                            str(tmp_path), mois_label=mois_label, log=st.write
                         )
+                        st.success("Récap généré.")
                     except Exception as e:
                         st.error(f"Erreur : {e}")
+
+    if "mo_recap_xlsx" in st.session_state:
+        st.download_button(
+            "Télécharger le récap",
+            data=st.session_state["mo_recap_xlsx"],
+            file_name="recap_chantiers.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="mo_recap_download",
+            on_click="ignore",
+        )
 
     st.divider()
 
@@ -197,12 +229,7 @@ with tab3:
         st.write("Vérifiez / ajustez le libellé de chaque mois (utilisé comme nom de colonne) :")
         mois_labels_input = {}
         for f in mo_multi_files:
-            try:
-                import openpyxl as _openpyxl
-                _wb = _openpyxl.load_workbook(io.BytesIO(f.getvalue()), read_only=True)
-                sheet_title = _wb.sheetnames[0]
-            except Exception:
-                sheet_title = ""
+            sheet_title = _read_first_sheet_title(f.getvalue())
             guess = suivi_mo.guess_month_label(f.name, sheet_title)
             mois_labels_input[f.name] = st.text_input(
                 f"Libellé pour « {f.name} »", value=guess, key=f"mo_multi_label_{f.name}"
@@ -220,14 +247,19 @@ with tab3:
 
                 with st.spinner("Génération en cours..."):
                     try:
-                        result_bytes = suivi_mo.traiter_multi(fichiers, log=st.write)
-                        st.success("Récap par chantier généré.")
-                        st.download_button(
-                            "Télécharger le récap par chantier",
-                            data=result_bytes,
-                            file_name="recap_par_chantier.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            key="mo_multi_download",
+                        st.session_state["mo_multi_xlsx"] = suivi_mo.traiter_multi(
+                            fichiers, log=st.write
                         )
+                        st.success("Récap par chantier généré.")
                     except Exception as e:
                         st.error(f"Erreur : {e}")
+
+    if "mo_multi_xlsx" in st.session_state:
+        st.download_button(
+            "Télécharger le récap par chantier",
+            data=st.session_state["mo_multi_xlsx"],
+            file_name="recap_par_chantier.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="mo_multi_download",
+            on_click="ignore",
+        )
