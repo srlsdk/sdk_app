@@ -150,7 +150,7 @@ def ocr_pdf(pdf_path: Path, log) -> tuple:
     tesseract_config = r"--oem 1 --psm 6"
 
     log(f"     Conversion PDF → images (DPI 300)...")
-    images = convert_from_path(str(pdf_path), dpi=300, fmt="png")
+    images = convert_from_path(str(pdf_path), dpi=200, fmt="png")
     nb_pages = len(images)
     log(f"     {nb_pages} page(s) — OCR sur {OCR_WORKERS} workers en parallèle...")
 
