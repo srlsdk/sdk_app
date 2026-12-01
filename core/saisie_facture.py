@@ -26,12 +26,14 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from core.api_utils import ERROR_MARK, ExtractionError, create_message, dedupe_rows, error_summary
 from core.config import HAIKU_MODEL
 
 # --- dépendances conversion PDF -> images (optionnelles) -----------------------
 PDF_RENDER_AVAILABLE = False
 try:
     from pdf2image import convert_from_path, pdfinfo_from_path
+    from PIL import Image
     PDF_RENDER_AVAILABLE = True
 except ImportError:
     pass
@@ -47,9 +49,18 @@ MAX_TEXT_CHARS            = 400_000
 MAX_VISION_PAGES_DIRECT   = 25
 VISION_SUBCHUNK_PAGES     = 8
 
-PDF_WORKERS    = 4
-RENDER_THREADS = 4
-VISION_DPI     = 160
+PDF_WORKERS           = 2      # PDF traités en parallèle (la concurrence API totale est plafonnée dans api_utils)
+VISION_CHUNK_WORKERS  = 2      # lots d'un même gros PDF scanné lus en parallèle
+VISION_OVERLAP_PAGES  = 1      # pages communes entre deux lots (un BL à cheval sur deux lots reste lisible)
+RENDER_THREADS        = 1      # threads de pdftoppm (le parallélisme est déjà géré plus haut)
+VISION_DPI            = 135    # ≈ 1 570 px sur le grand côté d'une page A4
+VISION_MAX_EDGE       = 1568   # grand côté maximal envoyé à Claude, en pixels (au-delà il réduit lui-même l'image)
+
+# champs d'une ligne extraite, utilisés pour fusionner les doublons
+ROW_FIELDS = [
+    "fournisseur", "chantier", "bon_livraison", "date_bl", "num_facture",
+    "date_facture", "echeance", "total_ht", "total_ttc",
+]
 
 COMMUNE_ALIASES = {
     "CLICHY": "CLICHY-SOUS-BOIS",
@@ -230,6 +241,8 @@ def _render_pdf_pages_b64(pdf_path: Path, start_page: int, end_page: int) -> lis
     )
     encoded_pages = []
     for offset, img in enumerate(images):
+        if max(img.size) > VISION_MAX_EDGE:
+            img.thumbnail((VISION_MAX_EDGE, VISION_MAX_EDGE), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=85, optimize=True)
         b64 = base64.standard_b64encode(buf.getvalue()).decode("utf-8")
@@ -252,32 +265,21 @@ def _call_claude_once(client, user_content, log) -> tuple:
     """
     Appelle l'API Claude avec tool_choice forcé.
     Retourne (rows, truncated) où truncated=True si stop_reason == 'max_tokens'.
+    Lève ExtractionError si l'appel échoue définitivement.
     """
-    for attempt in range(3):
-        try:
-            msg = client.messages.create(
-                model=MODEL,
-                max_tokens=MAX_TOKENS,
-                system=SYSTEM_PROMPT,
-                tools=[EXTRACTION_TOOL],
-                tool_choice={"type": "tool", "name": "enregistrer_bons_livraison"},
-                messages=[{
-                    "role": "user",
-                    "content": user_content,
-                }],
-            )
-            if getattr(msg, "stop_reason", None) == "max_tokens":
-                return [], True
-
-            rows = _extract_rows_from_tool_response(msg)
-            return rows, False
-
-        except anthropic.APIError as e:
-            log(f"     Erreur API (tentative {attempt + 1}/3) : {e}")
-            if attempt < 2:
-                time.sleep(RETRY_WAIT * (attempt + 1))
-
-    return [], False
+    msg = create_message(
+        client,
+        log,
+        model=MODEL,
+        max_tokens=MAX_TOKENS,
+        system=SYSTEM_PROMPT,
+        tools=[EXTRACTION_TOOL],
+        tool_choice={"type": "tool", "name": "enregistrer_bons_livraison"},
+        messages=[{"role": "user", "content": user_content}],
+    )
+    if getattr(msg, "stop_reason", None) == "max_tokens":
+        return [], True
+    return _extract_rows_from_tool_response(msg), False
 
 
 def _split_text_by_pages(text: str) -> list:
@@ -286,14 +288,19 @@ def _split_text_by_pages(text: str) -> list:
     return pages if pages else [text]
 
 
-def _extract_from_text_document(client, text: str, filename: str, log, depth: int = 0) -> list:
+def _extract_from_text_document(client, text: str, filename: str, log, errors: list, depth: int = 0) -> list:
     """Envoie le document texte complet en un seul appel ; redécoupe uniquement si max_tokens."""
     if depth == 0 and len(text) > MAX_TEXT_CHARS:
         log(f"     Avertissement : texte très long ({len(text)} chars), tronqué à {MAX_TEXT_CHARS}")
+        errors.append(f"document très long : seuls les {MAX_TEXT_CHARS:,} premiers caractères ont été lus".replace(",", " "))
         text = text[:MAX_TEXT_CHARS]
 
     prompt = f"Fichier : {filename}\n\n{text}"
-    rows, truncated = _call_claude_once(client, prompt, log)
+    try:
+        rows, truncated = _call_claude_once(client, prompt, log)
+    except ExtractionError as e:
+        errors.append(f"texte du document : {e}")
+        return []
     if not truncated:
         return rows
 
@@ -307,25 +314,25 @@ def _extract_from_text_document(client, text: str, filename: str, log, depth: in
         parts = [text[:mid], text[mid:]]
     else:
         log("     Impossible de redécouper davantage le document.")
+        errors.append("réponse tronquée, document impossible à redécouper davantage")
         return []
 
     combined = []
     for part in parts:
-        combined.extend(_extract_from_text_document(client, part, filename, log, depth=depth + 1))
+        combined.extend(_extract_from_text_document(client, part, filename, log, errors, depth=depth + 1))
     return combined
 
 
-def _extract_from_vision_pages(client, pdf_path: Path, start_page: int, end_page: int, nb_pages: int, log) -> list:
-    """Envoie les pages scannées en un seul appel ; scinde si dépassement ou max_tokens."""
-    page_count = end_page - start_page + 1
-    if page_count > MAX_VISION_PAGES_DIRECT:
-        combined = []
-        for s in range(start_page, end_page + 1, VISION_SUBCHUNK_PAGES):
-            e = min(s + VISION_SUBCHUNK_PAGES - 1, end_page)
-            combined.extend(_extract_from_vision_pages(client, pdf_path, s, e, nb_pages, log))
-        return combined
+def _extract_from_vision_pages(client, pdf_path: Path, start_page: int, end_page: int, nb_pages: int, log, errors: list) -> list:
+    """Envoie les pages scannées start..end en un seul appel ; scinde si max_tokens."""
+    label = f"page {start_page}" if start_page == end_page else f"pages {start_page}-{end_page}"
 
-    encoded_pages = _render_pdf_pages_b64(pdf_path, start_page, end_page)
+    try:
+        encoded_pages = _render_pdf_pages_b64(pdf_path, start_page, end_page)
+    except Exception as e:
+        errors.append(f"{label} : conversion en image impossible ({type(e).__name__}: {e})")
+        return []
+
     content_blocks = [
         {
             "type": "text",
@@ -339,32 +346,79 @@ def _extract_from_vision_pages(client, pdf_path: Path, start_page: int, end_page
         content_blocks.append({"type": "text", "text": f"=== PAGE {page_num} ==="})
         content_blocks.append({
             "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": "image/jpeg",
-                "data": b64,
-            },
+            "source": {"type": "base64", "media_type": "image/jpeg", "data": b64},
         })
 
-    rows, truncated = _call_claude_once(client, content_blocks, log)
+    try:
+        rows, truncated = _call_claude_once(client, content_blocks, log)
+    except ExtractionError as e:
+        errors.append(f"{label} : {e}")
+        return []
     if not truncated:
         return rows
 
     if start_page < end_page:
         mid = (start_page + end_page) // 2
-        log(f"     Lot pages {start_page}-{end_page} tronqué (max_tokens) → redécoupage en {start_page}-{mid} et {mid + 1}-{end_page}...")
-        left = _extract_from_vision_pages(client, pdf_path, start_page, mid, nb_pages, log)
-        right = _extract_from_vision_pages(client, pdf_path, mid + 1, end_page, nb_pages, log)
+        log(f"     Lot {label} tronqué (max_tokens) → redécoupage en {start_page}-{mid} et {mid + 1}-{end_page}...")
+        left = _extract_from_vision_pages(client, pdf_path, start_page, mid, nb_pages, log, errors)
+        right = _extract_from_vision_pages(client, pdf_path, mid + 1, end_page, nb_pages, log, errors)
         return left + right
 
     log(f"     Page {start_page} tronquée malgré le découpage unitaire.")
+    errors.append(f"page {start_page} : réponse tronquée malgré le découpage page par page")
     return []
+
+
+def _plan_vision_ranges(nb_pages: int) -> list:
+    """Lots de pages à lire : un seul si le PDF est court, sinon des lots qui se recouvrent."""
+    if nb_pages <= MAX_VISION_PAGES_DIRECT:
+        return [(1, nb_pages)]
+
+    step = max(VISION_SUBCHUNK_PAGES - VISION_OVERLAP_PAGES, 1)
+    ranges, start = [], 1
+    while start <= nb_pages:
+        end = min(start + VISION_SUBCHUNK_PAGES - 1, nb_pages)
+        ranges.append((start, end))
+        if end >= nb_pages:
+            break
+        start += step
+    return ranges
+
+
+def _extract_from_vision_document(client, pdf_path: Path, nb_pages: int, log, errors: list) -> list:
+    """Lit tout un PDF scanné, en lots parallèles (avec recouvrement) pour les gros fichiers."""
+    ranges = _plan_vision_ranges(nb_pages)
+    if len(ranges) == 1:
+        return _extract_from_vision_pages(client, pdf_path, ranges[0][0], ranges[0][1], nb_pages, log, errors)
+
+    log(
+        f"     {len(ranges)} lots de {VISION_SUBCHUNK_PAGES} pages max (recouvrement {VISION_OVERLAP_PAGES} page), "
+        f"{min(VISION_CHUNK_WORKERS, len(ranges))} en parallèle"
+    )
+
+    def work(i):
+        first, last = ranges[i]
+        try:
+            return i, _extract_from_vision_pages(client, pdf_path, first, last, nb_pages, log, errors)
+        except Exception as e:  # filet de sécurité : un lot ne doit pas faire perdre les autres
+            errors.append(f"pages {first}-{last} : erreur inattendue ({type(e).__name__}: {e})")
+            return i, []
+
+    results = [[] for _ in ranges]
+    with ThreadPoolExecutor(max_workers=min(VISION_CHUNK_WORKERS, len(ranges))) as ex:
+        for fut in as_completed([ex.submit(work, i) for i in range(len(ranges))]):
+            i, rows = fut.result()
+            results[i] = rows
+    return [r for rows in results for r in rows]
 
 
 # --- post-traitement léger (échéance par facture + normalisation commune) -------
 def _postprocess_rows(rows: list) -> list:
     if not rows:
         return []
+
+    # un même BL vu dans deux lots (recouvrement) ou deux fois dans le document : on fusionne
+    rows = dedupe_rows(rows, ("num_facture", "bon_livraison"), ROW_FIELDS)
 
     echeance_par_facture = {}
     for r in rows:
@@ -394,29 +448,42 @@ def _postprocess_rows(rows: list) -> list:
 
 
 # --- traitement d'un PDF ---------------------------------------------------------------
-def process_pdf(pdf_path: Path, client: anthropic.Anthropic, log) -> list:
-    """Retourne la liste des lignes (dict) extraites pour ce PDF."""
+def process_pdf(pdf_path: Path, client: anthropic.Anthropic, log) -> tuple:
+    """Retourne (rows, errors) : les lignes extraites et la liste des problèmes rencontrés."""
     log(f"\n  Fichier : {pdf_path.name}")
 
-    text, nb_pages = extract_pdf_text_native(pdf_path)
+    rows, errors = [], []
+    try:
+        text, nb_pages = extract_pdf_text_native(pdf_path)
 
-    if text.strip():
-        log(f"     Texte natif extrait ({nb_pages} pages, {len(text)} chars) → appel API ({MODEL})")
-        rows = _extract_from_text_document(client, text, pdf_path.name, log)
-    else:
-        if not PDF_RENDER_AVAILABLE:
+        if text.strip():
+            log(f"     Texte natif extrait ({nb_pages} pages, {len(text)} chars) → appel API ({MODEL})")
+            rows = _extract_from_text_document(client, text, pdf_path.name, log, errors)
+        elif not PDF_RENDER_AVAILABLE:
             log("     ERREUR : pdf2image / poppler indisponible pour convertir ce PDF scanné.")
-            return []
+            errors.append("PDF scanné mais pdf2image / poppler est indisponible sur le serveur")
+        else:
+            if nb_pages == 0:
+                nb_pages = pdfinfo_from_path(str(pdf_path))["Pages"]
+            log(f"     PDF scanné ({nb_pages} page(s)) → lecture visuelle par Claude ({MODEL}, {VISION_DPI} DPI)")
+            rows = _extract_from_vision_document(client, pdf_path, nb_pages, log, errors)
 
-        if nb_pages == 0:
-            nb_pages = pdfinfo_from_path(str(pdf_path))["Pages"]
+    except Exception as e:
+        log(f"     ERREUR inattendue : {type(e).__name__}: {e}")
+        errors.append(f"traitement interrompu ({type(e).__name__}: {e})")
 
-        log(f"     PDF scanné ({nb_pages} page(s)) → lecture visuelle par Claude ({MODEL}, {VISION_DPI} DPI)")
-        rows = _extract_from_vision_pages(client, pdf_path, 1, nb_pages, nb_pages, log)
-
+    avant = len(rows)
     rows = _postprocess_rows(rows)
+    if avant > len(rows):
+        log(f"     {avant - len(rows)} doublon(s) fusionné(s)")
+
+    if not rows and not errors:
+        errors.append("aucune ligne extraite (document vide ou non reconnu)")
+
+    for e in errors:
+        log(f"     [PROBLÈME] {e}")
     log(f"     → {len(rows)} ligne(s) extraite(s)")
-    return rows
+    return rows, errors
 
 
 # --- export Excel ------------------------------------------------------------------------
@@ -470,13 +537,17 @@ def build_excel(rows: list) -> bytes:
     num_font    = Font(name="Calibri", size=10)
     num_align   = Alignment(horizontal="right")
 
+    err_fill = PatternFill("solid", start_color="FFC7CE")
+    err_font = Font(name="Calibri", size=10, bold=True, color="9C0006")
+
     for r_idx, row in enumerate(df.itertuples(index=False), 2):
-        fill = alt_fill if r_idx % 2 == 0 else normal_fill
+        is_error = str(row[0] or "").startswith(ERROR_MARK)
+        fill = err_fill if is_error else (alt_fill if r_idx % 2 == 0 else normal_fill)
         for c_idx, value in enumerate(row, 1):
             cell        = ws.cell(row=r_idx, column=c_idx, value=value)
             cell.fill   = fill
             cell.border = border
-            cell.font   = num_font
+            cell.font   = err_font if is_error else num_font
             if c_idx in (8, 9):
                 try:
                     cell.value         = float(value) if value is not None else None
@@ -491,30 +562,43 @@ def build_excel(rows: list) -> bytes:
     return buf.getvalue()
 
 
-def traiter(pdf_paths: list, api_key: str, log=print) -> bytes:
+def traiter(pdf_paths: list, api_key: str, log=print) -> tuple:
     """
     Point d'entrée principal.
     pdf_paths : liste de chemins (Path) vers des PDF sur disque (temp dir).
-    Retourne le contenu xlsx en bytes.
+    Retourne (xlsx_bytes, echecs) où echecs est la liste des fichiers avec problème :
+        [{"fichier": "nom.pdf", "erreurs": ["...", ...]}, ...]
+    Chaque fichier en échec (total ou partiel) ajoute aussi une ligne rouge dans l'Excel.
     """
     if not pdf_paths:
-        return build_excel([])
+        return build_excel([]), []
 
-    client = anthropic.Anthropic(api_key=api_key, timeout=120.0, max_retries=5)
+    # max_retries réduit : les attentes et nouvelles tentatives sont gérées dans api_utils
+    client = anthropic.Anthropic(api_key=api_key, timeout=120.0, max_retries=2)
     results = [None] * len(pdf_paths)
 
     def work(idx, path):
         buf = []
-        rows = process_pdf(Path(path), client, buf.append)
-        return idx, rows, buf
+        try:
+            rows, errors = process_pdf(Path(path), client, buf.append)
+        except Exception as e:  # filet de sécurité : un fichier ne doit jamais faire perdre les autres
+            rows, errors = [], [f"traitement interrompu ({type(e).__name__}: {e})"]
+        return idx, rows, errors, buf
 
     with ThreadPoolExecutor(max_workers=min(PDF_WORKERS, len(pdf_paths))) as ex:
         futures = [ex.submit(work, i, p) for i, p in enumerate(pdf_paths)]
         for fut in as_completed(futures):
-            idx, rows, buf = fut.result()
-            results[idx] = rows
+            idx, rows, errors, buf = fut.result()
+            results[idx] = (rows, errors)
             for line in buf:
                 log(line)
 
-    all_rows = [r for rows in results if rows for r in rows]
-    return build_excel(all_rows)
+    all_rows, echecs = [], []
+    for path, (rows, errors) in zip(pdf_paths, results):
+        name = Path(path).name
+        all_rows.extend(rows)
+        if errors:
+            echecs.append({"fichier": name, "erreurs": errors})
+            all_rows.append({"fournisseur": error_summary(name, errors)})
+
+    return build_excel(all_rows), echecs
