@@ -57,6 +57,9 @@ with tab1:
     )
 
     if st.button("Lancer l'extraction", key="facture_run"):
+        # un nouveau lancement efface l'ancien résultat (sinon un échec laisserait l'ancien fichier téléchargeable)
+        st.session_state.pop("facture_xlsx", None)
+        st.session_state.pop("facture_echecs", None)
         api_key = get_api_key()
 
         if not uploaded_files:
@@ -97,12 +100,20 @@ with tab1:
 
                     with st.spinner("Extraction en cours..."):
                         try:
-                            st.session_state["facture_xlsx"] = saisie_facture.traiter(
-                                pdf_paths, api_key, log=log
-                            )
-                            st.success("Extraction terminée.")
+                            xlsx, echecs = saisie_facture.traiter(pdf_paths, api_key, log=log)
+                            st.session_state["facture_xlsx"] = xlsx
+                            st.session_state["facture_echecs"] = echecs
+                            if echecs:
+                                st.warning(
+                                    f"Extraction terminée avec des problèmes sur {len(echecs)} fichier(s) — voir ci-dessous."
+                                )
+                            else:
+                                st.success("Extraction terminée.")
                         except Exception as e:
                             st.error(f"Erreur : {e}")
+
+    for echec in st.session_state.get("facture_echecs", []):
+        st.warning(f"**{echec['fichier']}** : " + " ; ".join(echec["erreurs"]))
 
     if "facture_xlsx" in st.session_state:
         st.download_button(
@@ -125,6 +136,8 @@ with tab2:
     pdf_situation = st.file_uploader("PDF de facturation", type=["pdf"], key="situation_pdf")
 
     if st.button("Lancer l'extraction", key="situation_run"):
+        st.session_state.pop("situation_xlsx", None)
+        st.session_state.pop("situation_erreurs", None)
         api_key = get_api_key()
 
         if not pdf_situation:
@@ -146,12 +159,18 @@ with tab2:
 
                 with st.spinner("Extraction en cours..."):
                     try:
-                        st.session_state["situation_xlsx"] = saisie_situation.traiter(
-                            str(pdf_path), api_key, log=log
-                        )
-                        st.success("Extraction terminée.")
+                        xlsx, erreurs = saisie_situation.traiter(str(pdf_path), api_key, log=log)
+                        st.session_state["situation_xlsx"] = xlsx
+                        st.session_state["situation_erreurs"] = erreurs
+                        if erreurs:
+                            st.warning("Extraction terminée avec des problèmes — voir ci-dessous.")
+                        else:
+                            st.success("Extraction terminée.")
                     except Exception as e:
                         st.error(f"Erreur : {e}")
+
+    for erreur in st.session_state.get("situation_erreurs", []):
+        st.warning(erreur)
 
     if "situation_xlsx" in st.session_state:
         st.download_button(
